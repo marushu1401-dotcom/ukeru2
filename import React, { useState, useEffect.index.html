@@ -1,0 +1,2382 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  onAuthStateChanged,
+  signInWithCustomToken 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  addDoc, 
+  query, 
+  orderBy, 
+  onSnapshot, 
+  deleteDoc, 
+  doc, 
+  serverTimestamp,
+  updateDoc,
+  writeBatch,
+  where,
+  getDocs,
+  setDoc,
+  getDoc
+} from 'firebase/firestore';
+import { 
+  Upload, 
+  FileText, 
+  Trash2, 
+  Plus, 
+  Calendar, 
+  Store, 
+  Loader2, 
+  PieChart, 
+  List,
+  CheckCircle,
+  AlertCircle,
+  Image as ImageIcon,
+  X,
+  LayoutDashboard,
+  History,
+  PenLine,
+  CalendarRange,
+  Settings,
+  ChevronLeft,
+  ChevronRight,
+  Save,
+  Tag,
+  StickyNote,
+  Filter,
+  Search,
+  Edit2,
+  Info,
+  Eye,
+  ArrowLeft,
+  Maximize2,
+  Minimize2,
+  Table,
+  Download,
+  Printer,
+  Repeat,
+  CalendarDays
+} from 'lucide-react';
+import { 
+  BarChart, 
+  Bar, 
+  XAxis, 
+  YAxis, 
+  CartesianGrid, 
+  Tooltip, 
+  ResponsiveContainer,
+  Cell
+} from 'recharts';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'receipt-scanner-v1';
+
+// --- Constants ---
+const DEFAULT_CATEGORIES = ['食費', '日用品', '交通費', '交際費', '光熱費', '趣味・娯楽', '衣服・美容', '健康・医療', '通信費', '住居費', '教育費', '保険', '税金', 'その他'];
+const DEFAULT_MERCHANTS = ['セブンイレブン', 'ローソン', 'ファミリーマート', 'イオン', 'スーパー', 'Amazon', '楽天'];
+const DEFAULT_NOTES = ['ランチ', 'ディナー', '消耗品', '定期代', '自分へのご褒美', '家族用', '仕事用', 'プレゼント'];
+
+// --- Helper Functions for Holidays & Dates ---
+
+// 簡易的な日本の祝日判定 (2024-2030年対応版)
+const getHolidayName = (date) => {
+  const y = date.getFullYear();
+  const m = date.getMonth() + 1;
+  const d = date.getDate();
+  const day = date.getDay(); // 0:Sun, 1:Mon...
+
+  // 固定祝日
+  if (m === 1 && d === 1) return "元日";
+  if (m === 2 && d === 11) return "建国記念の日";
+  if (m === 2 && d === 23) return "天皇誕生日";
+  if (m === 4 && d === 29) return "昭和の日";
+  if (m === 5 && d === 3) return "憲法記念日";
+  if (m === 5 && d === 4) return "みどりの日";
+  if (m === 5 && d === 5) return "こどもの日";
+  if (m === 8 && d === 11) return "山の日";
+  if (m === 11 && d === 3) return "文化の日";
+  if (m === 11 && d === 23) return "勤労感謝の日";
+
+  // ハッピーマンデー
+  const getNthMonday = (year, month, n) => {
+    const firstDay = new Date(year, month - 1, 1).getDay();
+    const firstMonday = 1 + (8 - firstDay) % 7;
+    return firstMonday + (n - 1) * 7;
+  };
+
+  if (m === 1 && d === getNthMonday(y, 1, 2)) return "成人の日";
+  if (m === 7 && d === getNthMonday(y, 7, 3)) return "海の日";
+  if (m === 9 && d === getNthMonday(y, 9, 3)) return "敬老の日";
+  if (m === 10 && d === getNthMonday(y, 10, 2)) return "スポーツの日";
+
+  // 春分の日・秋分の日 (簡易計算)
+  const vernalEquinox = Math.floor(20.8431 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+  const autumnalEquinox = Math.floor(23.2488 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+  if (m === 3 && d === vernalEquinox) return "春分の日";
+  if (m === 9 && d === autumnalEquinox) return "秋分の日";
+
+  // 振替休日判定 (昨日が祝日で、かつ昨日が日曜日であれば今日は振替休日)
+  const yesterday = new Date(date);
+  yesterday.setDate(d - 1);
+  if (yesterday.getDay() === 0 && getHolidayName(yesterday)) return "振替休日";
+
+  return null;
+};
+
+// 営業日補正ロジック (土日祝なら翌日にずらす)
+const getNextBusinessDay = (year, month, targetDay) => {
+  let date = new Date(year, month - 1, targetDay);
+  
+  if (date.getMonth() !== month - 1) {
+    date = new Date(year, month, 0); // 末日
+  }
+
+  for (let i = 0; i < 30; i++) {
+    const dayOfWeek = date.getDay();
+    const holiday = getHolidayName(date);
+
+    if (dayOfWeek === 0 || dayOfWeek === 6 || holiday) {
+      date.setDate(date.getDate() + 1);
+    } else {
+      return date;
+    }
+  }
+  return date;
+};
+
+// --- Script Loading Hook ---
+const useExternalScripts = () => {
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    const loadScript = (src) => {
+      return new Promise((resolve, reject) => {
+        if (document.querySelector(`script[src="${src}"]`)) {
+          resolve();
+          return;
+        }
+        const script = document.createElement('script');
+        script.src = src;
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.appendChild(script);
+      });
+    };
+
+    Promise.all([
+      loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js'),
+      loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js')
+    ]).then(() => {
+      if (window.pdfjsLib) {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      }
+      setLoaded(true);
+    }).catch(err => console.error("Script load error:", err));
+  }, []);
+
+  return loaded;
+};
+
+// --- Helper Functions ---
+const DATE_PATTERNS = [
+  /(\d{4})[年\.\/-](\d{1,2})[月\.\/-](\d{1,2})/,
+  /(\d{1,2})[月\.\/-](\d{1,2})[日\s]/,
+];
+
+const parseReceiptText = (text) => {
+  let date = new Date().toISOString().split('T')[0];
+  let amount = 0;
+  let merchant = "";
+
+  const normalizedText = text
+    .replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0))
+    .replace(/[Ａ-Ｚａ-ｚ]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0))
+    .replace(/,/g, '');
+
+  const lines = normalizedText.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+
+  for (const line of lines) {
+    for (const pattern of DATE_PATTERNS) {
+      const match = line.match(pattern);
+      if (match) {
+        if (match.length === 4) {
+          date = `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
+        } else if (match.length === 3) {
+          const year = new Date().getFullYear();
+          date = `${year}-${match[1].padStart(2, '0')}-${match[2].padStart(2, '0')}`;
+        }
+        break;
+      }
+    }
+  }
+
+  const excludeKeywords = ['お釣', '釣銭', '電話', 'tel', 'fax', 'no', '番', '日時', 'ポイント', '税', '預', '会員', 'カード', 'change', 'due'];
+  const totalKeywords = ['合計', '支払', '請求', 'total', 'amount', '小計'];
+
+  let foundTotal = false;
+  let maxVal = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineLower = lines[i].toLowerCase();
+    const matches = lineLower.match(/\d+/g);
+    if (!matches) continue;
+
+    const lineValues = matches.map(n => parseInt(n, 10));
+    const lineMax = Math.max(...lineValues);
+
+    const isExcluded = excludeKeywords.some(k => lineLower.includes(k));
+    const isTotal = totalKeywords.some(k => lineLower.includes(k));
+
+    if (isTotal) {
+      if (lineMax > 0) {
+        amount = lineMax;
+        foundTotal = true;
+        break;
+      } else if (i + 1 < lines.length) {
+        const nextLineLower = lines[i+1].toLowerCase();
+        const nextMatches = nextLineLower.match(/\d+/g);
+        if (nextMatches) {
+           amount = parseInt(nextMatches[0], 10);
+           foundTotal = true;
+           break;
+        }
+      }
+    }
+
+    if (!isExcluded && !foundTotal) {
+      if (lineMax < 10000000 && lineMax > maxVal) {
+        maxVal = lineMax;
+      }
+    }
+  }
+
+  if (!foundTotal && maxVal > 0) {
+    amount = maxVal;
+  }
+
+  for (let i = 0; i < Math.min(6, lines.length); i++) {
+    const line = lines[i];
+    if (line.length > 2 && !/\d/.test(line) && !/レシート|領収|明細|売上/.test(line)) {
+      merchant = line;
+      break;
+    }
+  }
+  
+  return { date, amount, merchant, rawText: text, note: '' };
+};
+
+const compressImage = async (imageSource, maxWidth = 800, quality = 0.6) => {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "Anonymous";
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      let width = img.width;
+      let height = img.height;
+
+      if (width > maxWidth) {
+        height = Math.round((height * maxWidth) / width);
+        width = maxWidth;
+      }
+
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = reject;
+    
+    if (imageSource instanceof Blob) {
+        img.src = URL.createObjectURL(imageSource);
+    } else {
+        img.src = imageSource;
+    }
+  });
+};
+
+
+// --- Components ---
+
+const LoadingOverlay = ({ status, progress }) => (
+  <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center flex-col text-white">
+    <Loader2 className="w-12 h-12 animate-spin mb-4" />
+    <h3 className="text-xl font-bold">{status}</h3>
+    {progress > 0 && (
+      <div className="w-64 bg-gray-700 rounded-full h-2.5 mt-4">
+        <div className="bg-blue-500 h-2.5 rounded-full" style={{ width: `${progress * 100}%` }}></div>
+      </div>
+    )}
+    <p className="mt-2 text-sm text-gray-300">少々お待ちください...</p>
+  </div>
+);
+
+const FileUploader = ({ onFileProcess }) => {
+  const fileInputRef = useRef(null);
+
+  const handleFileChange = (e) => {
+    const file = e.target.files[0];
+    if (file) onFileProcess(file);
+  };
+
+  return (
+    <div 
+      className="border-2 border-dashed border-gray-300 rounded-xl p-8 text-center hover:bg-gray-50 transition-colors cursor-pointer group"
+      onClick={() => fileInputRef.current?.click()}
+    >
+      <input 
+        type="file" 
+        ref={fileInputRef} 
+        onChange={handleFileChange} 
+        accept="image/*,application/pdf" 
+        className="hidden" 
+      />
+      <div className="w-16 h-16 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-4 group-hover:scale-110 transition-transform">
+        <Upload className="w-8 h-8" />
+      </div>
+      <h3 className="text-lg font-semibold text-gray-800">レシートをアップロード</h3>
+      <p className="text-gray-500 text-sm mt-2">画像 (.jpg, .png) または PDFファイルをドロップ</p>
+      <button className="mt-4 px-4 py-2 bg-white border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-100">
+        ファイルを選択
+      </button>
+    </div>
+  );
+};
+
+const ImageModal = ({ src, onClose }) => {
+  return (
+    <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4" onClick={onClose}>
+      <div className="relative max-w-4xl max-h-full">
+        <button onClick={onClose} className="absolute -top-10 right-0 text-white hover:text-gray-300">
+          <X className="w-8 h-8" />
+        </button>
+        <img src={src} alt="Receipt Preview" className="max-w-full max-h-[90vh] rounded-lg shadow-2xl" />
+      </div>
+    </div>
+  );
+};
+
+// --- Fixed Expenses Components ---
+
+const FixedExpenseForm = ({ initialData, onSave, onCancel, categories }) => {
+  const [formData, setFormData] = useState(initialData || {
+    name: '',
+    amount: '',
+    category: categories[0] || '',
+    payDay: 25, // デフォルト25日
+    frequencyType: 'monthly', // monthly, custom
+    customMonths: [], // 1-12
+    note: ''
+  });
+
+  const handleChange = (e) => {
+    const { name, value } = e.target;
+    setFormData(prev => ({
+      ...prev,
+      [name]: name === 'amount' || name === 'payDay' ? parseInt(value) || 0 : value
+    }));
+  };
+
+  const toggleMonth = (month) => {
+    setFormData(prev => {
+      const months = prev.customMonths.includes(month)
+        ? prev.customMonths.filter(m => m !== month)
+        : [...prev.customMonths, month].sort((a,b) => a-b);
+      return { ...prev, customMonths: months };
+    });
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (formData.frequencyType === 'custom' && formData.customMonths.length === 0) {
+      alert("支払月を選択してください");
+      return;
+    }
+    onSave(formData);
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 z-40 flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden">
+        <div className="p-6 border-b border-gray-100 flex justify-between items-center">
+          <h2 className="text-xl font-bold text-gray-800">固定費の登録・編集</h2>
+          <button onClick={onCancel} className="text-gray-400 hover:text-gray-600">
+            <X className="w-6 h-6" />
+          </button>
+        </div>
+        
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">名称</label>
+            <input 
+              type="text" 
+              name="name"
+              value={formData.name}
+              onChange={handleChange}
+              placeholder="例: 家賃、電気代"
+              className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+              required
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">金額 (円)</label>
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 font-bold">¥</span>
+                <input 
+                  type="number" 
+                  name="amount"
+                  value={formData.amount}
+                  onChange={handleChange}
+                  className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+                  required
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">カテゴリ</label>
+              <select 
+                name="category" 
+                value={formData.category} 
+                onChange={handleChange}
+                className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none bg-white"
+              >
+                {categories.map((cat, i) => (
+                  <option key={i} value={cat}>{cat}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">支払日</label>
+            <div className="flex items-center gap-2">
+              <span className="text-gray-600">毎月</span>
+              <select 
+                name="payDay" 
+                value={formData.payDay} 
+                onChange={handleChange}
+                className="w-20 px-2 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none bg-white text-center"
+              >
+                {Array.from({length: 31}, (_, i) => i + 1).map(d => (
+                  <option key={d} value={d}>{d}</option>
+                ))}
+              </select>
+              <span className="text-gray-600">日</span>
+            </div>
+            <p className="text-xs text-gray-400 mt-1 flex items-center gap-1">
+              <Info className="w-3 h-3" /> 土日祝の場合は自動的に翌営業日にずらします
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">支払い頻度</label>
+            <div className="flex gap-4 mb-2">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input 
+                  type="radio" 
+                  name="frequencyType" 
+                  value="monthly" 
+                  checked={formData.frequencyType === 'monthly'} 
+                  onChange={handleChange}
+                  className="text-blue-600 focus:ring-blue-500"
+                />
+                <span className="text-sm text-gray-700">毎月</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input 
+                  type="radio" 
+                  name="frequencyType" 
+                  value="custom" 
+                  checked={formData.frequencyType === 'custom'} 
+                  onChange={handleChange}
+                  className="text-blue-600 focus:ring-blue-500"
+                />
+                <span className="text-sm text-gray-700">各月 (選択)</span>
+              </label>
+            </div>
+            
+            {formData.frequencyType === 'custom' && (
+              <div className="bg-gray-50 p-3 rounded-lg border border-gray-200 grid grid-cols-6 gap-2">
+                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(m => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => toggleMonth(m)}
+                    className={`text-xs py-1 rounded border ${
+                      formData.customMonths.includes(m) 
+                        ? 'bg-blue-600 text-white border-blue-600' 
+                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    {m}月
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">備考</label>
+            <input 
+              type="text" 
+              name="note"
+              value={formData.note}
+              onChange={handleChange}
+              placeholder="メモ"
+              className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+            />
+          </div>
+
+          <div className="pt-4 flex gap-3">
+            <button 
+              type="button" 
+              onClick={onCancel}
+              className="flex-1 px-4 py-2 bg-gray-100 text-gray-700 rounded-lg font-medium hover:bg-gray-200 transition-colors"
+            >
+              キャンセル
+            </button>
+            <button 
+              type="submit" 
+              className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg font-medium hover:bg-blue-700 transition-colors shadow-lg shadow-blue-200"
+            >
+              登録する
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+const FixedExpensesView = ({ user, categories, onSave, onDelete, fixedExpenses }) => {
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState(null);
+
+  const handleSave = (data) => {
+    onSave({ ...data, id: editingItem?.id });
+    setIsModalOpen(false);
+    setEditingItem(null);
+  };
+
+  const handleEdit = (item) => {
+    setEditingItem(item);
+    setIsModalOpen(true);
+  };
+
+  const handleDelete = (id) => {
+    if (confirm("この固定費設定を削除しますか？")) {
+      onDelete(id);
+    }
+  };
+
+  const calculateNextPayment = (item) => {
+    const today = new Date();
+    let targetMonth = today.getMonth() + 1;
+    let targetYear = today.getFullYear();
+    let day = item.payDay;
+
+    if (today.getDate() > day) {
+      targetMonth++;
+      if (targetMonth > 12) {
+        targetMonth = 1;
+        targetYear++;
+      }
+    }
+
+    if (item.frequencyType === 'custom') {
+      let found = false;
+      for (let i = 0; i < 12; i++) {
+        let m = targetMonth + i;
+        let y = targetYear;
+        if (m > 12) {
+          m -= 12;
+          y++;
+        }
+        if (item.customMonths.includes(m)) {
+          targetMonth = m;
+          targetYear = y;
+          found = true;
+          break;
+        }
+      }
+      if (!found) return null; 
+    }
+
+    const actualDate = getNextBusinessDay(targetYear, targetMonth, day);
+    return actualDate;
+  };
+
+  return (
+    <div className="space-y-6 animate-in fade-in duration-500">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-xl font-bold text-gray-800 flex items-center gap-2">
+            <Repeat className="w-6 h-6 text-blue-500" />
+            固定費・定期支払い
+          </h2>
+          <p className="text-sm text-gray-500 mt-1">
+            家賃やサブスクリプションなど、毎月の支払いを管理します（最大20件）
+          </p>
+        </div>
+        <button 
+          onClick={() => { setEditingItem(null); setIsModalOpen(true); }}
+          className="px-4 py-2 bg-blue-600 text-white rounded-lg font-medium hover:bg-blue-700 transition-colors shadow-md flex items-center gap-2"
+          disabled={fixedExpenses.length >= 20}
+        >
+          <Plus className="w-4 h-4" />
+          新規登録
+        </button>
+      </div>
+
+      {(isModalOpen || editingItem) && (
+        <FixedExpenseForm 
+          initialData={editingItem}
+          onSave={handleSave}
+          onCancel={() => { setIsModalOpen(false); setEditingItem(null); }}
+          categories={categories}
+        />
+      )}
+
+      {fixedExpenses.length === 0 ? (
+        <div className="text-center py-12 bg-white rounded-xl shadow-sm border border-gray-100">
+          <div className="bg-gray-50 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
+            <Repeat className="w-8 h-8 text-gray-400" />
+          </div>
+          <h3 className="text-gray-500 font-medium">固定費が登録されていません</h3>
+          <p className="text-gray-400 text-sm">右上のボタンから追加してください</p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {fixedExpenses.map(item => {
+            const nextPaymentDate = calculateNextPayment(item);
+            const dateString = nextPaymentDate 
+              ? `${nextPaymentDate.getFullYear()}/${nextPaymentDate.getMonth()+1}/${nextPaymentDate.getDate()}`
+              : '予定なし';
+            
+            const isAdjusted = nextPaymentDate && nextPaymentDate.getDate() !== item.payDay;
+
+            return (
+              <div key={item.id} className="bg-white p-5 rounded-xl shadow-sm border border-gray-100 hover:shadow-md transition-shadow">
+                <div className="flex justify-between items-start mb-2">
+                  <div>
+                    <h3 className="font-bold text-gray-800 text-lg">{item.name}</h3>
+                    <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-600 mt-1">
+                      {item.category}
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-xl font-bold text-gray-900">¥{item.amount.toLocaleString()}</p>
+                    <p className="text-xs text-gray-400">
+                      {item.frequencyType === 'monthly' ? '毎月' : '指定月'}払い
+                    </p>
+                  </div>
+                </div>
+                
+                <div className="mt-4 pt-3 border-t border-gray-50 flex items-center justify-between">
+                  <div className="text-sm">
+                    <p className="text-gray-500 text-xs">次回予定日</p>
+                    <div className="flex items-center gap-1 font-medium text-blue-600">
+                      <CalendarDays className="w-4 h-4" />
+                      {dateString}
+                      {isAdjusted && (
+                        <span className="text-[10px] bg-yellow-100 text-yellow-700 px-1 rounded border border-yellow-200">
+                          休日補正
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <button 
+                      onClick={() => handleEdit(item)}
+                      className="p-2 text-gray-400 hover:text-blue-500 hover:bg-blue-50 rounded-full transition-colors"
+                    >
+                      <Edit2 className="w-4 h-4" />
+                    </button>
+                    <button 
+                      onClick={() => handleDelete(item.id)}
+                      className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-full transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const ExpenseForm = ({ initialData, onSave, onCancel, isModal = true, title = "内容の確認・編集", categories = DEFAULT_CATEGORIES, merchants = DEFAULT_MERCHANTS, notes = DEFAULT_NOTES }) => {
+  const [formData, setFormData] = useState(initialData);
+
+  useEffect(() => {
+    setFormData(initialData);
+  }, [initialData]);
+
+  const handleChange = (e) => {
+    const { name, value } = e.target;
+    setFormData(prev => ({
+      ...prev,
+      [name]: name === 'amount' ? parseInt(value) || 0 : value
+    }));
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    onSave(formData);
+  };
+
+  const Content = (
+    <div className={`bg-white rounded-2xl ${isModal ? 'shadow-xl w-full max-w-md' : 'shadow-sm border border-gray-100 w-full'}`}>
+      <div className="p-6 border-b border-gray-100 flex justify-between items-center">
+        <h2 className="text-xl font-bold text-gray-800">{title}</h2>
+        {isModal && (
+          <button onClick={onCancel} className="text-gray-400 hover:text-gray-600">
+            <X className="w-6 h-6" />
+          </button>
+        )}
+      </div>
+      
+      <form onSubmit={handleSubmit} className="p-6 space-y-4">
+        {formData.attachment && isModal && (
+          <div className="mb-4 p-2 bg-gray-50 border border-gray-200 rounded-lg flex items-center gap-2">
+            <ImageIcon className="w-5 h-5 text-gray-500" />
+            <span className="text-sm text-gray-600">画像が添付されています</span>
+          </div>
+        )}
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-1">店舗・サービス名</label>
+          <div className="relative">
+            <Store className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-5 h-5" />
+            <input 
+              type="text" 
+              name="merchant"
+              value={formData.merchant}
+              onChange={handleChange}
+              list="merchant-options"
+              placeholder="例: セブンイレブン"
+              className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none"
+              required
+            />
+            <datalist id="merchant-options">
+              {merchants.map((m, i) => <option key={i} value={m} />)}
+            </datalist>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-4">
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">日付</label>
+            <div className="relative">
+              <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-5 h-5" />
+              <input 
+                type="date" 
+                name="date"
+                value={formData.date}
+                onChange={handleChange}
+                className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none"
+                required
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">金額 (円)</label>
+            <div className="relative">
+              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 font-bold">¥</span>
+              <input 
+                type="number" 
+                name="amount"
+                value={formData.amount}
+                onChange={handleChange}
+                placeholder="0"
+                className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none"
+                required
+              />
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-1">カテゴリ</label>
+          <select 
+            name="category" 
+            value={formData.category} 
+            onChange={handleChange}
+            className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none bg-white"
+          >
+            {categories.map((cat, i) => (
+              <option key={i} value={cat}>{cat}</option>
+            ))}
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-1">備考</label>
+          <div className="relative">
+            <StickyNote className="absolute left-3 top-3 text-gray-400 w-5 h-5" />
+            <input
+              type="text"
+              name="note"
+              value={formData.note || ''}
+              onChange={handleChange}
+              list="note-options"
+              placeholder="メモや詳細を入力 (リストから選択可)"
+              className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none"
+            />
+            <datalist id="note-options">
+              {notes.map((n, i) => <option key={i} value={n} />)}
+            </datalist>
+          </div>
+        </div>
+
+        <div className="pt-4 flex gap-3">
+           {isModal ? (
+             <button 
+              type="button" 
+              onClick={onCancel}
+              className="flex-1 px-4 py-2 bg-gray-100 text-gray-700 rounded-lg font-medium hover:bg-gray-200 transition-colors"
+            >
+              キャンセル
+            </button>
+           ) : (
+             <button 
+              type="button" 
+              onClick={onCancel}
+              className="flex-1 px-4 py-2 bg-white border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 transition-colors"
+            >
+              取り消す
+            </button>
+           )}
+          <button 
+            type="submit" 
+            className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg font-medium hover:bg-blue-700 transition-colors shadow-lg shadow-blue-200 flex items-center justify-center gap-2"
+          >
+            <Save className="w-4 h-4" />
+            {isModal ? '保存する' : '登録する'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
+  if (isModal) {
+    return (
+      <div className="fixed inset-0 bg-black/50 z-40 flex items-center justify-center p-4">
+        {Content}
+      </div>
+    );
+  }
+  return Content;
+};
+
+// ... ExpenseList, DashboardChart, DayDetailModal, MatrixCalendar, CalendarView are same as before ...
+// Including them to maintain the full runnable file.
+
+const ExpenseList = ({ expenses, onDelete, onEdit, onViewImage, categories, merchants, notes, isDummy = false }) => {
+  const [filters, setFilters] = useState({
+    merchantKeyword: '',
+    noteKeyword: '',
+    category: '',
+    dateStart: '',
+    dateEnd: ''
+  });
+
+  const handleFilterChange = (e) => {
+    const { name, value } = e.target;
+    setFilters(prev => ({ ...prev, [name]: value }));
+  };
+
+  const filteredExpenses = useMemo(() => {
+    return expenses.filter(expense => {
+      if (filters.merchantKeyword) {
+        if (!expense.merchant.toLowerCase().includes(filters.merchantKeyword.toLowerCase())) return false;
+      }
+      if (filters.noteKeyword) {
+        if (!(expense.note || '').toLowerCase().includes(filters.noteKeyword.toLowerCase())) return false;
+      }
+      if (filters.category && expense.category !== filters.category) {
+        return false;
+      }
+      if (filters.dateStart && expense.date < filters.dateStart) return false;
+      if (filters.dateEnd && expense.date > filters.dateEnd) return false;
+      return true;
+    });
+  }, [expenses, filters]);
+
+  return (
+    <div className="space-y-4">
+      {isDummy && (
+        <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 flex items-start gap-2 text-sm text-blue-700">
+          <Info className="w-5 h-5 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">サンプルデータを表示中</p>
+            <p>データがまだありません。以下は表示イメージです。データを追加するとこの表示は消えます。</p>
+          </div>
+        </div>
+      )}
+
+      {/* Filter Bar */}
+      <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100">
+        <div className="space-y-3">
+          <div className="flex flex-col md:flex-row gap-3">
+            <div className="relative flex-1">
+              <Store className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-4 h-4" />
+              <input
+                type="text"
+                name="merchantKeyword"
+                value={filters.merchantKeyword}
+                onChange={handleFilterChange}
+                list="merchant-filter-options"
+                placeholder="店名を検索..."
+                className="w-full pl-9 pr-4 py-2 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+              />
+              <datalist id="merchant-filter-options">
+                {merchants && merchants.map((m, i) => <option key={i} value={m} />)}
+              </datalist>
+            </div>
+            <div className="relative flex-1">
+              <StickyNote className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-4 h-4" />
+              <input
+                type="text"
+                name="noteKeyword"
+                value={filters.noteKeyword}
+                onChange={handleFilterChange}
+                list="note-filter-options"
+                placeholder="備考を検索..."
+                className="w-full pl-9 pr-4 py-2 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+              />
+              <datalist id="note-filter-options">
+                {notes && notes.map((n, i) => <option key={i} value={n} />)}
+              </datalist>
+            </div>
+          </div>
+          <div className="flex gap-3 flex-wrap">
+            <select
+              name="category"
+              value={filters.category}
+              onChange={handleFilterChange}
+              className="px-3 py-2 border border-gray-200 rounded-lg text-sm bg-white focus:ring-2 focus:ring-blue-500 outline-none min-w-[120px]"
+            >
+              <option value="">全カテゴリ</option>
+              {categories.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                name="dateStart"
+                value={filters.dateStart}
+                onChange={handleFilterChange}
+                className="px-3 py-2 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+              />
+              <span className="text-gray-400">~</span>
+              <input
+                type="date"
+                name="dateEnd"
+                value={filters.dateEnd}
+                onChange={handleFilterChange}
+                className="px-3 py-2 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Results */}
+      {filteredExpenses.length === 0 ? (
+         <div className="text-center py-12 bg-white rounded-xl shadow-sm border border-gray-100">
+          <div className="bg-gray-50 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
+            <List className="w-8 h-8 text-gray-400" />
+          </div>
+          <h3 className="text-gray-500 font-medium">データが見つかりません</h3>
+          <p className="text-gray-400 text-sm">条件を変更してみてください</p>
+        </div>
+      ) : (
+        <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead className="bg-gray-50 text-gray-500 text-sm">
+                <tr>
+                  <th className="px-6 py-3 text-left font-medium whitespace-nowrap">日付</th>
+                  <th className="px-6 py-3 text-left font-medium whitespace-nowrap">店舗・内容</th>
+                  <th className="px-6 py-3 text-left font-medium whitespace-nowrap">カテゴリ</th>
+                  <th className="px-6 py-3 text-left font-medium min-w-[150px]">備考</th>
+                  <th className="px-6 py-3 text-right font-medium whitespace-nowrap">金額</th>
+                  <th className="px-6 py-3 text-center font-medium whitespace-nowrap">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {filteredExpenses.map((expense) => (
+                  <tr key={expense.id} className="hover:bg-gray-50 transition-colors group">
+                    <td className="px-6 py-4 text-sm text-gray-600 whitespace-nowrap">{expense.date}</td>
+                    <td className="px-6 py-4 text-sm font-medium text-gray-900 whitespace-nowrap">
+                      <div className="flex items-center gap-2">
+                        {expense.attachment && (
+                           <ImageIcon className="w-4 h-4 text-blue-500 flex-shrink-0" />
+                        )}
+                        {expense.merchant}
+                      </div>
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800">
+                        {expense.category}
+                      </span>
+                    </td>
+                    <td className="px-6 py-4 text-sm text-gray-500">
+                      {expense.note && (
+                        <div className="flex items-start gap-1 max-w-xs break-words">
+                          <StickyNote className="w-3 h-3 mt-1 flex-shrink-0 opacity-50" />
+                          <span className="line-clamp-2">{expense.note}</span>
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-6 py-4 text-sm text-gray-900 font-bold text-right whitespace-nowrap">
+                      ¥{expense.amount.toLocaleString()}
+                    </td>
+                    <td className="px-6 py-4 text-center whitespace-nowrap">
+                      <div className="flex items-center justify-center gap-2">
+                         {expense.attachment && (
+                           <button 
+                            onClick={() => {
+                              if (isDummy) return;
+                              onViewImage(expense.attachment);
+                            }}
+                            className={`text-gray-400 transition-colors p-2 rounded-full ${isDummy ? 'cursor-not-allowed opacity-50' : 'hover:text-green-500 hover:bg-green-50'}`}
+                            title="画像を表示"
+                          >
+                            <Eye className="w-4 h-4" />
+                          </button>
+                         )}
+                        <button 
+                          onClick={() => {
+                            if (isDummy) {
+                              alert("サンプルデータは編集できません");
+                              return;
+                            }
+                            onEdit(expense);
+                          }}
+                          className={`text-gray-400 transition-colors p-2 rounded-full ${isDummy ? 'cursor-not-allowed opacity-50' : 'hover:text-blue-500 hover:bg-blue-50'}`}
+                          title="編集"
+                        >
+                          <Edit2 className="w-4 h-4" />
+                        </button>
+                        <button 
+                          onClick={() => {
+                            if (isDummy) {
+                              alert("サンプルデータは削除できません");
+                              return;
+                            }
+                            onDelete(expense.id);
+                          }}
+                          className={`text-gray-400 transition-colors p-2 rounded-full ${isDummy ? 'cursor-not-allowed opacity-50' : 'hover:text-red-500 hover:bg-red-50'}`}
+                          title="削除"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const DashboardChart = ({ expenses }) => {
+  const data = useMemo(() => {
+    const map = {};
+    expenses.forEach(e => {
+      map[e.category] = (map[e.category] || 0) + e.amount;
+    });
+    return Object.entries(map).map(([name, value]) => ({ name, value })).sort((a,b) => b.value - a.value);
+  }, [expenses]);
+
+  if (data.length === 0) return null;
+
+  return (
+    <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 h-80">
+      <h3 className="text-lg font-bold text-gray-800 mb-4">カテゴリ別支出</h3>
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart data={data} layout="vertical" margin={{ top: 5, right: 30, left: 20, bottom: 5 }}>
+          <CartesianGrid strokeDasharray="3 3" horizontal={true} vertical={false} />
+          <XAxis type="number" hide />
+          <YAxis dataKey="name" type="category" width={80} tick={{fontSize: 12}} />
+          <Tooltip 
+            formatter={(value) => `¥${value.toLocaleString()}`}
+            contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
+          />
+          <Bar dataKey="value" fill="#3b82f6" radius={[0, 4, 4, 0]} barSize={20}>
+            {data.map((entry, index) => (
+              <Cell key={`cell-${index}`} fill={['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'][index % 5]} />
+            ))}
+          </Bar>
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+};
+
+const MatrixCalendar = ({ expenses, categories, onClose }) => {
+  const [currentDate, setCurrentDate] = useState(new Date());
+  const [viewMode, setViewMode] = useState('scroll'); 
+
+  const year = currentDate.getFullYear();
+  const month = currentDate.getMonth();
+  
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const days = Array.from({ length: daysInMonth }, (_, i) => i + 1);
+
+  const matrixData = useMemo(() => {
+    const data = {};
+    const dailyTotals = {};
+    const categoryTotals = {};
+
+    categories.forEach(cat => {
+      data[cat] = {};
+      categoryTotals[cat] = 0;
+    });
+
+    expenses.forEach(e => {
+      const d = new Date(e.date);
+      if (d.getFullYear() === year && d.getMonth() === month) {
+        const day = d.getDate();
+        const cat = e.category;
+        
+        if (data[cat]) {
+          data[cat][day] = (data[cat][day] || 0) + e.amount;
+          categoryTotals[cat] += e.amount;
+          dailyTotals[day] = (dailyTotals[day] || 0) + e.amount;
+        }
+      }
+    });
+
+    return { data, dailyTotals, categoryTotals };
+  }, [expenses, year, month, categories]);
+
+  const changeMonth = (delta) => {
+    setCurrentDate(new Date(year, month + delta, 1));
+  };
+
+  const grandTotal = Object.values(matrixData.categoryTotals).reduce((a, b) => a + b, 0);
+
+  const handleExportCSV = () => {
+    const header = ["カテゴリ", ...days.map(d => `${d}日`), "合計"];
+    const rows = categories.map(cat => {
+      const rowData = days.map(d => matrixData.data[cat][d] || 0);
+      const rowTotal = matrixData.categoryTotals[cat] || 0;
+      return [`"${cat}"`, ...rowData, rowTotal];
+    });
+    const dailyTotalRow = ["日計", ...days.map(d => matrixData.dailyTotals[d] || 0), grandTotal];
+    const csvContent = [
+      header.join(','),
+      ...rows.map(row => row.join(',')),
+      dailyTotalRow.join(',')
+    ].join('\n');
+    const bom = new Uint8Array([0xEF, 0xBB, 0xBF]);
+    const blob = new Blob([bom, csvContent], { type: 'text/csv' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `household_account_book_${year}_${month + 1}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  return (
+    <div className="fixed inset-0 bg-white z-50 flex flex-col animate-in slide-in-from-bottom duration-300">
+      <style>{`
+        @media print {
+          body * {
+            visibility: hidden;
+          }
+          #matrix-calendar-container, #matrix-calendar-container * {
+            visibility: visible;
+          }
+          #matrix-calendar-container {
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            overflow: visible;
+            background: white;
+            padding: 20px;
+          }
+          .no-print {
+            display: none !important;
+          }
+          @page {
+            size: landscape;
+            margin: 5mm;
+          }
+          .print-fit-table {
+            width: 100% !important;
+            min-width: 0 !important;
+            font-size: 8pt !important;
+          }
+          .print-fit-cell {
+            padding: 2px !important;
+            white-space: nowrap !important;
+          }
+        }
+      `}</style>
+
+      {/* Header */}
+      <div className="bg-blue-600 text-white p-4 flex items-center justify-between shadow-md z-20 no-print">
+        <div className="flex items-center gap-4">
+          <button onClick={onClose} className="p-2 hover:bg-white/10 rounded-full">
+            <Minimize2 className="w-6 h-6" />
+          </button>
+          <h2 className="text-xl font-bold flex items-center gap-2">
+            <Table className="w-5 h-5" />
+            月間集計表
+          </h2>
+          
+          <div className="flex bg-blue-800 rounded-lg p-1 ml-4">
+            <button 
+              onClick={() => setViewMode('scroll')}
+              className={`px-3 py-1 rounded-md text-sm font-medium transition-colors ${viewMode === 'scroll' ? 'bg-white text-blue-800' : 'text-blue-200 hover:text-white'}`}
+            >
+              通常
+            </button>
+            <button 
+              onClick={() => setViewMode('fit')}
+              className={`px-3 py-1 rounded-md text-sm font-medium transition-colors ${viewMode === 'fit' ? 'bg-white text-blue-800' : 'text-blue-200 hover:text-white'}`}
+            >
+              月表示
+            </button>
+          </div>
+
+          <button 
+            onClick={handleExportCSV}
+            className="ml-2 px-3 py-1.5 bg-white/20 hover:bg-white/30 rounded-lg flex items-center gap-2 text-sm font-medium transition-colors border border-white/20"
+            title="CSV形式でダウンロード"
+          >
+            <Download className="w-4 h-4" />
+            <span className="hidden sm:inline">CSV</span>
+          </button>
+          
+          {viewMode === 'fit' && (
+            <button 
+              onClick={handlePrint}
+              className="ml-2 px-3 py-1.5 bg-white text-blue-600 hover:bg-blue-50 rounded-lg flex items-center gap-2 text-sm font-bold transition-colors shadow-sm"
+              title="PDF出力（印刷）"
+            >
+              <Printer className="w-4 h-4" />
+              <span className="hidden sm:inline">PDF出力</span>
+            </button>
+          )}
+        </div>
+        <div className="flex items-center gap-4">
+          <div className="flex items-center bg-blue-700 rounded-lg p-1">
+            <button onClick={() => changeMonth(-1)} className="p-1 hover:bg-blue-600 rounded">
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+            <span className="px-4 font-bold">{year}年 {month + 1}月</span>
+            <button onClick={() => changeMonth(1)} className="p-1 hover:bg-blue-600 rounded">
+              <ChevronRight className="w-5 h-5" />
+            </button>
+          </div>
+          <div className="hidden sm:block text-right">
+            <p className="text-xs text-blue-200">合計支出</p>
+            <p className="text-xl font-bold">¥{grandTotal.toLocaleString()}</p>
+          </div>
+        </div>
+      </div>
+
+      {/* Matrix Table */}
+      <div id="matrix-calendar-container" className="flex-1 overflow-auto bg-gray-50 p-4">
+        <div className="hidden print:block text-center mb-4">
+          <h1 className="text-2xl font-bold text-gray-800">{year}年 {month + 1}月 家計簿集計</h1>
+          <p className="text-sm text-gray-500">合計支出: ¥{grandTotal.toLocaleString()}</p>
+        </div>
+
+        <div className={`bg-white rounded-lg shadow border border-gray-200 inline-block ${viewMode === 'scroll' ? 'min-w-full' : 'w-full'} print-fit-table`}>
+          <table className={`w-full border-collapse ${viewMode === 'fit' ? 'table-fixed' : ''}`}>
+            <thead className={`bg-gray-100 ${viewMode === 'scroll' ? 'sticky top-0 z-20 shadow-[0_2px_4px_rgba(0,0,0,0.05)]' : ''} text-xs text-gray-500 font-medium`}>
+              <tr>
+                <th className={`p-3 border-b border-r border-gray-200 ${viewMode === 'scroll' ? 'sticky left-0 bg-gray-100 z-30 min-w-[120px]' : 'w-[100px]'} text-left print-fit-cell`}>
+                  カテゴリ
+                </th>
+                {days.map(d => {
+                  const dateObj = new Date(year, month, d);
+                  const dayOfWeek = dateObj.getDay(); 
+                  const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
+                  const colorClass = dayOfWeek === 0 ? 'text-red-500' : dayOfWeek === 6 ? 'text-blue-500' : '';
+                  
+                  return (
+                    <th key={d} className={`p-2 border-b border-gray-200 text-center ${colorClass} ${isWeekend ? 'bg-gray-50' : ''} ${viewMode === 'scroll' ? 'min-w-[50px]' : ''} print-fit-cell`}>
+                      <div>{d}</div>
+                      {viewMode === 'scroll' && (
+                        <div className="text-[10px] opacity-70">
+                          {['日','月','火','水','木','金','土'][dayOfWeek]}
+                        </div>
+                      )}
+                    </th>
+                  );
+                })}
+                <th className={`p-3 border-b border-l border-gray-200 bg-gray-100 text-right ${viewMode === 'scroll' ? 'min-w-[100px]' : 'w-[80px]'} print-fit-cell`}>合計</th>
+              </tr>
+            </thead>
+            <tbody className={`text-sm ${viewMode === 'fit' ? 'text-[10px]' : ''}`}>
+              {categories.map(cat => (
+                <tr key={cat} className="hover:bg-blue-50/30 transition-colors">
+                  <td className={`p-3 border-b border-r border-gray-200 ${viewMode === 'scroll' ? 'sticky left-0 bg-white z-10' : ''} font-medium text-gray-700 truncate print-fit-cell`}>
+                    {cat}
+                  </td>
+                  {days.map(d => {
+                    const val = matrixData.data[cat][d];
+                    return (
+                      <td key={d} className="p-2 border-b border-gray-100 text-right text-gray-600 print-fit-cell">
+                        {val ? `¥${val.toLocaleString()}` : <span className="text-gray-200">-</span>}
+                      </td>
+                    );
+                  })}
+                  <td className="p-3 border-b border-l border-gray-200 bg-gray-50 font-bold text-gray-800 text-right print-fit-cell">
+                    {matrixData.categoryTotals[cat] > 0 ? `¥${matrixData.categoryTotals[cat].toLocaleString()}` : '-'}
+                  </td>
+                </tr>
+              ))}
+              
+              <tr className={`bg-blue-50 font-bold text-gray-800 ${viewMode === 'scroll' ? 'sticky bottom-0 z-20 shadow-[0_-2px_4px_rgba(0,0,0,0.05)]' : ''}`}>
+                <td className={`p-3 border-t border-r border-blue-100 ${viewMode === 'scroll' ? 'sticky left-0 bg-blue-50 z-30' : ''} print-fit-cell`}>
+                  日計
+                </td>
+                {days.map(d => {
+                  const val = matrixData.dailyTotals[d];
+                  return (
+                    <td key={d} className="p-2 border-t border-blue-100 text-right text-blue-700 print-fit-cell">
+                      {val ? `¥${val.toLocaleString()}` : '-'}
+                    </td>
+                  );
+                })}
+                <td className={`p-3 border-t border-l border-blue-100 bg-blue-100 text-right text-blue-900 ${viewMode === 'scroll' ? 'text-lg' : ''} print-fit-cell`}>
+                  ¥{grandTotal.toLocaleString()}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const CalendarView = ({ expenses, onEdit, categories }) => {
+  const [currentDate, setCurrentDate] = useState(new Date());
+  const [selectedDate, setSelectedDate] = useState(null); 
+  const [isFullScreen, setIsFullScreen] = useState(false); 
+
+  const getDaysInMonth = (date) => {
+    const year = date.getFullYear();
+    const month = date.getMonth();
+    const firstDay = new Date(year, month, 1);
+    const lastDay = new Date(year, month + 1, 0);
+    const daysInMonth = lastDay.getDate();
+    const startingDay = firstDay.getDay(); 
+    
+    const days = [];
+    for (let i = 0; i < startingDay; i++) {
+      days.push(null);
+    }
+    for (let i = 1; i <= daysInMonth; i++) {
+      days.push(new Date(year, month, i));
+    }
+    return days;
+  };
+
+  const days = getDaysInMonth(currentDate);
+
+  const dailyDataMap = useMemo(() => {
+    const map = {};
+    expenses.forEach(e => {
+      const d = e.date; 
+      if (!map[d]) map[d] = [];
+      map[d].push(e);
+    });
+    return map;
+  }, [expenses]);
+
+  const changeMonth = (delta) => {
+    setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() + delta, 1));
+  };
+
+  const formatYMD = (date) => {
+    if (!date) return "";
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  };
+
+  const getDailyCategorySummary = (dailyExpenses) => {
+    const summary = {};
+    dailyExpenses.forEach(e => {
+      summary[e.category] = (summary[e.category] || 0) + e.amount;
+    });
+    return Object.entries(summary).sort((a,b) => b[1] - a[1]);
+  };
+
+  return (
+    <>
+      {isFullScreen && (
+        <MatrixCalendar 
+          expenses={expenses} 
+          categories={categories} 
+          onClose={() => setIsFullScreen(false)} 
+        />
+      )}
+
+      <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-6">
+        {selectedDate && (
+          <DayDetailModal 
+            date={selectedDate} 
+            expenses={dailyDataMap[formatYMD(selectedDate)] || []} 
+            onClose={() => setSelectedDate(null)}
+            onEdit={onEdit}
+          />
+        )}
+
+        <div className="flex items-center justify-between mb-6">
+          <h2 className="text-xl font-bold text-gray-800">
+            {currentDate.getFullYear()}年 {currentDate.getMonth() + 1}月
+          </h2>
+          <div className="flex gap-2">
+            <button 
+              onClick={() => setIsFullScreen(true)}
+              className="p-2 bg-blue-50 text-blue-600 hover:bg-blue-100 rounded-lg flex items-center gap-1 text-sm font-bold mr-2"
+            >
+              <Maximize2 className="w-4 h-4" />
+              集計表
+            </button>
+            <button onClick={() => changeMonth(-1)} className="p-2 hover:bg-gray-100 rounded-lg text-gray-600">
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+            <button onClick={() => changeMonth(1)} className="p-2 hover:bg-gray-100 rounded-lg text-gray-600">
+              <ChevronRight className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-7 gap-px bg-gray-200 border border-gray-200 rounded-lg overflow-hidden">
+          {['日', '月', '火', '水', '木', '金', '土'].map((day, i) => (
+            <div key={day} className={`bg-gray-50 p-2 text-center text-xs font-bold ${i === 0 ? 'text-red-500' : i === 6 ? 'text-blue-500' : 'text-gray-500'}`}>
+              {day}
+            </div>
+          ))}
+          {days.map((date, idx) => {
+            const dateStr = formatYMD(date);
+            const dailyExpenses = date ? (dailyDataMap[dateStr] || []) : [];
+            const categorySummary = getDailyCategorySummary(dailyExpenses);
+            const totalAmount = dailyExpenses.reduce((sum, e) => sum + e.amount, 0);
+
+            return (
+              <div 
+                key={idx} 
+                className={`bg-white min-h-[100px] p-2 flex flex-col items-start transition-colors ${!date ? 'bg-gray-50' : 'hover:bg-blue-50 cursor-pointer'}`}
+                onClick={() => date && setSelectedDate(date)}
+              >
+                {date && (
+                  <>
+                    <span className={`text-sm font-medium w-6 h-6 flex items-center justify-center rounded-full mb-1 ${
+                      formatYMD(new Date()) === dateStr ? 'bg-blue-600 text-white' : 'text-gray-700'
+                    }`}>
+                      {date.getDate()}
+                    </span>
+                    
+                    <div className="w-full space-y-1 overflow-hidden">
+                      {categorySummary.slice(0, 3).map(([cat, amt], i) => (
+                        <div key={i} className="flex justify-between items-center text-[10px] text-gray-600">
+                          <span className="truncate max-w-[50px]">{cat}</span>
+                          <span className="font-bold">¥{amt.toLocaleString()}</span>
+                        </div>
+                      ))}
+                      {categorySummary.length > 3 && (
+                        <div className="text-[10px] text-gray-400 text-center">他 {categorySummary.length - 3} 件</div>
+                      )}
+                    </div>
+
+                    {totalAmount > 0 && (
+                      <div className="mt-auto w-full pt-1 border-t border-gray-100 text-right">
+                         <span className="text-xs font-bold text-blue-600">
+                           Total ¥{totalAmount.toLocaleString()}
+                         </span>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+};
+
+const SettingsView = ({ 
+  user, 
+  onDeleteAll, 
+  categories, 
+  merchants, 
+  notes, 
+  onUpdateSettings,
+  fixedExpenses,
+  onSaveFixedExpense,
+  onDeleteFixedExpense
+}) => {
+  const [newCategory, setNewCategory] = useState('');
+  const [newMerchant, setNewMerchant] = useState('');
+  const [newNote, setNewNote] = useState('');
+  
+  // Fixed Expense List Edit State
+  const [isFixedExpenseModalOpen, setIsFixedExpenseModalOpen] = useState(false);
+  const [editingFixedExpense, setEditingFixedExpense] = useState(null);
+
+  const handleAddCategory = () => {
+    if (!newCategory.trim()) return;
+    if (categories.includes(newCategory.trim())) {
+      alert("既に存在します");
+      return;
+    }
+    const updated = [...categories, newCategory.trim()];
+    onUpdateSettings({ categories: updated });
+    setNewCategory('');
+  };
+
+  const handleDeleteCategory = (cat) => {
+    if (!confirm(`カテゴリ「${cat}」を削除しますか？`)) return;
+    const updated = categories.filter(c => c !== cat);
+    onUpdateSettings({ categories: updated });
+  };
+
+  const handleAddMerchant = () => {
+    if (!newMerchant.trim()) return;
+    if (merchants.includes(newMerchant.trim())) {
+      alert("既に存在します");
+      return;
+    }
+    const updated = [...merchants, newMerchant.trim()];
+    onUpdateSettings({ merchants: updated });
+    setNewMerchant('');
+  };
+
+  const handleDeleteMerchant = (mer) => {
+    if (!confirm(`店名「${mer}」を削除しますか？`)) return;
+    const updated = merchants.filter(m => m !== mer);
+    onUpdateSettings({ merchants: updated });
+  };
+
+  const handleAddNote = () => {
+    if (!newNote.trim()) return;
+    if (notes.includes(newNote.trim())) {
+      alert("既に存在します");
+      return;
+    }
+    const updated = [...notes, newNote.trim()];
+    onUpdateSettings({ notes: updated });
+    setNewNote('');
+  };
+
+  const handleDeleteNote = (n) => {
+    if (!confirm(`備考「${n}」を削除しますか？`)) return;
+    const updated = notes.filter(item => item !== n);
+    onUpdateSettings({ notes: updated });
+  };
+
+  // Fixed Expense Handlers in Settings
+  const handleEditFixedExpense = (item) => {
+    setEditingFixedExpense(item);
+    setIsFixedExpenseModalOpen(true);
+  };
+
+  const handleDeleteFixedExpenseItem = (id) => {
+    if(confirm("この固定費設定を削除しますか？")) {
+      onDeleteFixedExpense(id);
+    }
+  };
+
+  const handleSaveFixedExpenseItem = (data) => {
+    onSaveFixedExpense({ ...data, id: editingFixedExpense?.id });
+    setIsFixedExpenseModalOpen(false);
+    setEditingFixedExpense(null);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-6">
+        <h3 className="text-lg font-bold text-gray-800 mb-4 flex items-center gap-2">
+          <Settings className="w-5 h-5 text-gray-500" />
+          アプリ設定
+        </h3>
+        
+        <div className="space-y-8">
+          {/* Categories Settings */}
+          <div>
+            <h4 className="font-bold text-gray-700 mb-3 flex items-center gap-2">
+              <Tag className="w-4 h-4" /> カテゴリ管理
+            </h4>
+            <div className="flex gap-2 mb-3">
+              <input 
+                type="text" 
+                value={newCategory}
+                onChange={(e) => setNewCategory(e.target.value)}
+                placeholder="新しいカテゴリ名"
+                className="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-sm"
+              />
+              <button onClick={handleAddCategory} className="px-3 py-2 bg-blue-600 text-white rounded-lg text-sm font-bold">
+                追加
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2 max-h-60 overflow-y-auto p-2 border border-gray-100 rounded-lg bg-gray-50/50">
+              {categories.map((cat) => (
+                <div key={cat} className="flex items-center gap-1 bg-white border border-gray-200 px-3 py-1 rounded-full text-sm text-gray-700 shadow-sm">
+                  {cat}
+                  <button onClick={() => handleDeleteCategory(cat)} className="ml-1 text-gray-400 hover:text-red-500">
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <hr className="border-gray-100" />
+
+          {/* Merchants Settings */}
+          <div>
+            <h4 className="font-bold text-gray-700 mb-3 flex items-center gap-2">
+              <Store className="w-4 h-4" /> よく使う店名管理
+            </h4>
+            <div className="flex gap-2 mb-3">
+              <input 
+                type="text" 
+                value={newMerchant}
+                onChange={(e) => setNewMerchant(e.target.value)}
+                placeholder="新しい店名 (例: セブンイレブン)"
+                className="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-sm"
+              />
+              <button onClick={handleAddMerchant} className="px-3 py-2 bg-blue-600 text-white rounded-lg text-sm font-bold">
+                追加
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {merchants.map((mer) => (
+                <div key={mer} className="flex items-center gap-1 bg-gray-100 px-3 py-1 rounded-full text-sm text-gray-700">
+                  {mer}
+                  <button onClick={() => handleDeleteMerchant(mer)} className="ml-1 text-gray-400 hover:text-red-500">
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <hr className="border-gray-100" />
+
+          {/* Notes Settings */}
+          <div>
+            <h4 className="font-bold text-gray-700 mb-3 flex items-center gap-2">
+              <StickyNote className="w-4 h-4" /> よく使う備考管理
+            </h4>
+            <div className="flex gap-2 mb-3">
+              <input 
+                type="text" 
+                value={newNote}
+                onChange={(e) => setNewNote(e.target.value)}
+                placeholder="新しい備考 (例: ランチ)"
+                className="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-sm"
+              />
+              <button onClick={handleAddNote} className="px-3 py-2 bg-blue-600 text-white rounded-lg text-sm font-bold">
+                追加
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {notes.map((n) => (
+                <div key={n} className="flex items-center gap-1 bg-gray-100 px-3 py-1 rounded-full text-sm text-gray-700">
+                  {n}
+                  <button onClick={() => handleDeleteNote(n)} className="ml-1 text-gray-400 hover:text-red-500">
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <hr className="border-gray-100" />
+
+          {/* Fixed Expenses Settings */}
+          <div>
+            <div className="flex items-center justify-between mb-3">
+              <h4 className="font-bold text-gray-700 flex items-center gap-2">
+                <Repeat className="w-4 h-4" /> 固定費設定
+              </h4>
+              <button 
+                onClick={() => { setEditingFixedExpense(null); setIsFixedExpenseModalOpen(true); }}
+                className="text-xs px-2 py-1 bg-blue-50 text-blue-600 hover:bg-blue-100 rounded font-medium border border-blue-100"
+              >
+                + 新規追加
+              </button>
+            </div>
+            
+            <div className="space-y-2 mb-3 bg-gray-50/50 p-2 rounded-lg border border-gray-100">
+              {fixedExpenses.length === 0 ? (
+                <p className="text-xs text-gray-400 text-center py-2">登録なし</p>
+              ) : (
+                fixedExpenses.map(item => (
+                  <div key={item.id} className="flex items-center justify-between bg-white p-2 rounded border border-gray-200 shadow-sm">
+                    <div className="flex-1 min-w-0 mr-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-gray-800 truncate">{item.name}</span>
+                        <span className="text-[10px] bg-gray-100 px-1 rounded text-gray-500">{item.category}</span>
+                      </div>
+                      <div className="text-xs text-gray-500">
+                        {item.frequencyType === 'monthly' ? '毎月' : '指定月'} {item.payDay}日支払い - ¥{item.amount.toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="flex gap-1 shrink-0">
+                      <button 
+                        onClick={() => handleEditFixedExpense(item)}
+                        className="p-1.5 text-gray-400 hover:text-blue-500 hover:bg-blue-50 rounded transition-colors"
+                      >
+                        <Edit2 className="w-3 h-3" />
+                      </button>
+                      <button 
+                        onClick={() => handleDeleteFixedExpenseItem(item.id)}
+                        className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <hr className="border-gray-100" />
+
+          {/* Danger Zone */}
+          <div className="flex items-center justify-between py-2">
+            <div>
+              <p className="font-medium text-gray-900">ユーザーID</p>
+              <p className="text-sm text-gray-500 font-mono mt-1">{user?.uid || '未接続'}</p>
+            </div>
+          </div>
+
+          <div className="pt-2">
+            <h4 className="text-red-600 font-bold mb-2">危険な操作</h4>
+            <p className="text-sm text-gray-500 mb-4">保存されているすべての支出データを削除します。</p>
+            <button 
+              onClick={onDeleteAll}
+              className="px-4 py-2 border border-red-200 bg-red-50 text-red-600 rounded-lg font-medium hover:bg-red-100 transition-colors flex items-center gap-2"
+            >
+              <Trash2 className="w-4 h-4" />
+              すべてのデータを削除
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Modal for Fixed Expense Form in Settings */}
+      {(isFixedExpenseModalOpen || editingFixedExpense) && (
+        <FixedExpenseForm 
+          initialData={editingFixedExpense}
+          onSave={handleSaveFixedExpenseItem}
+          onCancel={() => { setIsFixedExpenseModalOpen(false); setEditingFixedExpense(null); }}
+          categories={categories}
+        />
+      )}
+    </div>
+  );
+};
+
+// --- Main Application Component ---
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [expenses, setExpenses] = useState([]);
+  const [fixedExpenses, setFixedExpenses] = useState([]);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [processStatus, setProcessStatus] = useState('');
+  const [scanProgress, setScanProgress] = useState(0);
+  
+  // Modal & Editing State
+  const [scannedData, setScannedData] = useState(null); // 新規追加(スキャン後)用
+  const [editingExpense, setEditingExpense] = useState(null); // 編集用
+  const [viewingImage, setViewingImage] = useState(null); // 画像閲覧用
+
+  const [activeTab, setActiveTab] = useState('receipts'); 
+  
+  // Settings State
+  const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
+  const [merchants, setMerchants] = useState(DEFAULT_MERCHANTS);
+  const [notes, setNotes] = useState(DEFAULT_NOTES);
+  
+  const scriptsLoaded = useExternalScripts();
+
+  // Auth
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // Firestore Sync - Expenses
+  useEffect(() => {
+    if (!user) return;
+    const q = query(
+      collection(db, 'artifacts', appId, 'users', user.uid, 'expenses'),
+      orderBy('date', 'desc')
+    );
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      setExpenses(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (error) => {
+      console.error("Firestore error:", error);
+    });
+    return () => unsubscribe();
+  }, [user]);
+
+  // Firestore Sync - Fixed Expenses
+  useEffect(() => {
+    if (!user) return;
+    const q = query(collection(db, 'artifacts', appId, 'users', user.uid, 'fixed_expenses'));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      setFixedExpenses(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+    }, (error) => {
+      console.error("Firestore error (fixed):", error);
+    });
+    return () => unsubscribe();
+  }, [user]);
+
+  // Firestore Sync - Settings
+  useEffect(() => {
+    if (!user) return;
+    const settingsDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'general');
+    
+    const unsubscribe = onSnapshot(settingsDocRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        if (data.categories) setCategories(data.categories);
+        if (data.merchants) setMerchants(data.merchants);
+        if (data.notes) setNotes(data.notes);
+      } else {
+        // Init default settings if not exists
+        setDoc(settingsDocRef, {
+          categories: DEFAULT_CATEGORIES,
+          merchants: DEFAULT_MERCHANTS,
+          notes: DEFAULT_NOTES
+        }, { merge: true });
+      }
+    });
+
+    return () => unsubscribe();
+  }, [user]);
+
+  const handleUpdateSettings = async (newSettings) => {
+    if (!user) return;
+    try {
+      const settingsDocRef = doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'general');
+      await setDoc(settingsDocRef, newSettings, { merge: true });
+    } catch (e) {
+      console.error("Settings update error:", e);
+      alert("設定の保存に失敗しました");
+    }
+  };
+
+  const processFile = async (file) => {
+    if (!scriptsLoaded) {
+      alert("システム準備中です。少々お待ちください。");
+      return;
+    }
+
+    setIsProcessing(true);
+    setScanProgress(0);
+    setProcessStatus("ファイルを読み込み中...");
+
+    try {
+      let text = "";
+      let attachment = null;
+      
+      if (file.type === 'application/pdf') {
+        const { text: pdfText, imageBase64 } = await processPdf(file);
+        text = pdfText;
+        attachment = imageBase64;
+      } else {
+        // 画像の場合、圧縮して保存
+        attachment = await compressImage(file);
+        text = await processImage(file);
+      }
+
+      setProcessStatus("データを解析中...");
+      const parsed = parseReceiptText(text);
+      
+      setScannedData({
+        ...parsed,
+        category: categories[0] || 'その他',
+        attachment // 画像データを追加
+      });
+
+    } catch (error) {
+      console.error("Processing failed:", error);
+      alert("読み取りに失敗しました。ファイル形式を確認してください。");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const processImage = async (file) => {
+    setProcessStatus("画像をスキャン中...");
+    const { createWorker } = window.Tesseract;
+    const worker = await createWorker('jpn', 1, {
+      logger: m => {
+        if (m.status === 'recognizing text') {
+          setScanProgress(m.progress);
+        }
+      }
+    });
+    
+    const { data: { text } } = await worker.recognize(file);
+    await worker.terminate();
+    return text;
+  };
+
+  const processPdf = async (file) => {
+    setProcessStatus("PDFを画像化中...");
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    
+    const page = await pdf.getPage(1);
+    const viewport = page.getViewport({ scale: 2.0 });
+    
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    canvas.height = viewport.height;
+    canvas.width = viewport.width;
+
+    await page.render({ canvasContext: context, viewport: viewport }).promise;
+    
+    // Canvasから画像を圧縮して取得
+    const imageBase64 = await compressImage(canvas.toDataURL());
+
+    return new Promise((resolve) => {
+      canvas.toBlob(async (blob) => {
+        const text = await processImage(blob);
+        resolve({ text, imageBase64 });
+      }, 'image/png');
+    });
+  };
+
+  const handleSaveExpense = async (data) => {
+    if (!user) return;
+    try {
+      // 編集の場合 (IDがあるかどうか)
+      if (editingExpense) {
+        await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'expenses', editingExpense.id), {
+          ...data,
+          updatedAt: serverTimestamp()
+        });
+        setEditingExpense(null);
+      } else {
+        // 新規作成の場合
+        await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'expenses'), {
+          ...data,
+          createdAt: serverTimestamp()
+        });
+        setScannedData(null); 
+        if (activeTab === 'manual') {
+          alert("保存しました！");
+        }
+      }
+    } catch (error) {
+      console.error("Save error:", error);
+      alert("保存に失敗しました(画像サイズが大きすぎる可能性があります)");
+    }
+  };
+
+  const handleDelete = async (id) => {
+    if (!confirm("この記録を削除しますか？")) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'expenses', id));
+    } catch (error) {
+      console.error("Delete error:", error);
+    }
+  };
+
+  const handleDeleteAll = async () => {
+    if (!user) return;
+    if (!confirm("本当に全てのデータを削除しますか？この操作は取り消せません。")) return;
+    if (!confirm("本当の本当に削除しますか？データは完全に消去され、復元できません。")) return;
+    
+    try {
+      const q = query(collection(db, 'artifacts', appId, 'users', user.uid, 'expenses'));
+      const snapshot = await getDocs(q);
+      const batch = writeBatch(db);
+      
+      snapshot.docs.forEach((doc) => {
+        batch.delete(doc.ref);
+      });
+      
+      await batch.commit();
+      alert("全てのデータを削除しました。");
+    } catch (error) {
+      console.error("Batch delete error:", error);
+      alert("削除中にエラーが発生しました。");
+    }
+  };
+
+  // Fixed Expense Handlers
+  const handleSaveFixedExpense = async (data) => {
+    if (!user) return;
+    try {
+      if (data.id) {
+        await updateDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'fixed_expenses', data.id), {
+          ...data,
+          updatedAt: serverTimestamp()
+        });
+      } else {
+        await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'fixed_expenses'), {
+          ...data,
+          createdAt: serverTimestamp()
+        });
+      }
+    } catch (error) {
+      console.error("Save fixed expense error:", error);
+      alert("固定費の保存に失敗しました");
+    }
+  };
+
+  const handleDeleteFixedExpense = async (id) => {
+    if (!user) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'fixed_expenses', id));
+    } catch (error) {
+      console.error("Delete fixed expense error:", error);
+    }
+  };
+
+  const manualInitialData = {
+    date: new Date().toISOString().split('T')[0],
+    amount: '',
+    merchant: '',
+    category: categories[0] || 'その他',
+    note: ''
+  };
+
+  const renderContent = () => {
+    switch (activeTab) {
+      case 'receipts':
+        // スキャンデータがある場合は確認・編集画面を表示
+        if (scannedData) {
+          return (
+            <div className="animate-in fade-in zoom-in duration-300">
+               <div className="flex items-center justify-between mb-4">
+                 <h2 className="text-xl font-bold text-gray-800 flex items-center gap-2">
+                   <FileText className="w-5 h-5 text-blue-500" />
+                   読み取り結果の確認
+                 </h2>
+                 <button 
+                   onClick={() => setScannedData(null)}
+                   className="flex items-center gap-1 text-sm text-gray-500 hover:text-gray-700"
+                 >
+                   <ArrowLeft className="w-4 h-4" />
+                   戻る
+                 </button>
+               </div>
+               
+               <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                  {/* 画像プレビューエリア */}
+                  <div className="bg-gray-100 rounded-xl p-4 flex items-center justify-center border border-gray-200 min-h-[300px] lg:min-h-[500px]">
+                     {scannedData.attachment ? (
+                       <img 
+                         src={scannedData.attachment} 
+                         className="max-w-full max-h-[70vh] object-contain rounded shadow-sm cursor-pointer hover:opacity-95 transition-opacity" 
+                         onClick={() => setViewingImage(scannedData.attachment)}
+                         alt="Scanned Receipt"
+                       />
+                     ) : (
+                       <div className="text-center text-gray-400">
+                         <ImageIcon className="w-12 h-12 mx-auto mb-2 opacity-50" />
+                         <p>画像プレビューなし</p>
+                       </div>
+                     )}
+                  </div>
+                  
+                  {/* フォームエリア */}
+                  <div>
+                     <ExpenseForm 
+                       initialData={scannedData}
+                       onSave={handleSaveExpense}
+                       onCancel={() => setScannedData(null)}
+                       isModal={false} // タブ内表示モード
+                       categories={categories}
+                       merchants={merchants}
+                       notes={notes}
+                     />
+                  </div>
+               </div>
+            </div>
+          );
+        }
+
+        // 通常時はダッシュボード表示
+        return (
+          <div className="space-y-8 animate-in fade-in duration-500">
+            {/* Chart Only */}
+            <div className="grid grid-cols-1 gap-6">
+              <DashboardChart expenses={expenses} />
+            </div>
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+              <h2 className="text-lg font-bold text-gray-800 mb-4 flex items-center gap-2">
+                <Plus className="w-5 h-5 text-blue-500" />
+                新しいレシートを追加
+              </h2>
+              <FileUploader onFileProcess={processFile} />
+              <div className="mt-4 flex gap-4 text-xs text-gray-400 justify-center">
+                 <span className="flex items-center gap-1"><ImageIcon className="w-3 h-3"/> JPG, PNG 対応</span>
+                 <span className="flex items-center gap-1"><FileText className="w-3 h-3"/> PDF 対応</span>
+                 <span className="flex items-center gap-1"><AlertCircle className="w-3 h-3"/> OCRは100%ではありません</span>
+              </div>
+            </div>
+          </div>
+        );
+      case 'manual':
+        return (
+          <div className="animate-in fade-in duration-500 max-w-xl mx-auto">
+             <div className="mb-6">
+               <h2 className="text-lg font-bold text-gray-800 flex items-center gap-2">
+                 <PenLine className="w-5 h-5 text-blue-500" />
+                 手入力で追加
+               </h2>
+               <p className="text-sm text-gray-500">レシートがない支出や、読み取れなかった場合に入力してください。</p>
+             </div>
+             <ExpenseForm 
+               initialData={manualInitialData}
+               onSave={handleSaveExpense}
+               isModal={false}
+               title="支出入力フォーム"
+               categories={categories}
+               merchants={merchants}
+               notes={notes}
+             />
+          </div>
+        );
+      case 'fixed_expenses':
+        return (
+          <div className="animate-in fade-in duration-500">
+            <FixedExpensesView 
+              user={user}
+              categories={categories}
+              onSave={handleSaveFixedExpense}
+              onDelete={handleDeleteFixedExpense}
+              fixedExpenses={fixedExpenses}
+            />
+          </div>
+        );
+      case 'history':
+        // Determine whether to show real data or dummy data
+        const showDummy = expenses.length === 0;
+        const displayData = showDummy ? DUMMY_EXPENSES : expenses;
+
+        return (
+          <div className="animate-in fade-in duration-500">
+             <div className="flex items-center justify-between mb-4">
+               <h2 className="text-lg font-bold text-gray-800">支出履歴一覧</h2>
+               <div className="text-sm text-gray-500">
+                 全 {displayData.length} 件
+               </div>
+             </div>
+             <ExpenseList 
+              expenses={displayData} 
+              onDelete={handleDelete} 
+              onEdit={setEditingExpense}
+              onViewImage={setViewingImage}
+              categories={categories}
+              merchants={merchants}
+              notes={notes}
+              isDummy={showDummy}
+            />
+          </div>
+        );
+      case 'calendar':
+        return (
+          <div className="animate-in fade-in duration-500">
+            <CalendarView 
+              expenses={expenses} 
+              onEdit={setEditingExpense} 
+              categories={categories}
+            />
+          </div>
+        );
+      case 'settings':
+        return (
+          <div className="animate-in fade-in duration-500 max-w-2xl mx-auto">
+            <SettingsView 
+              user={user} 
+              onDeleteAll={handleDeleteAll} 
+              categories={categories}
+              merchants={merchants}
+              notes={notes}
+              onUpdateSettings={handleUpdateSettings}
+              fixedExpenses={fixedExpenses}
+              onSaveFixedExpense={handleSaveFixedExpense}
+              onDeleteFixedExpense={handleDeleteFixedExpense}
+            />
+          </div>
+        );
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-gray-900 font-sans flex flex-col">
+      {isProcessing && <LoadingOverlay status={processStatus} progress={scanProgress} />}
+      
+      {/* 新規登録用モーダルは削除（タブ内表示に変更済み） */}
+
+      {/* 編集用モーダル */}
+      {editingExpense && (
+        <ExpenseForm 
+          initialData={editingExpense} 
+          onSave={handleSaveExpense} 
+          onCancel={() => setEditingExpense(null)}
+          isModal={true}
+          title="記録の編集"
+          categories={categories}
+          merchants={merchants}
+          notes={notes}
+        />
+      )}
+
+      {/* 画像閲覧用モーダル */}
+      {viewingImage && (
+        <ImageModal 
+          src={viewingImage} 
+          onClose={() => setViewingImage(null)} 
+        />
+      )}
+
+      <header className="bg-white border-b border-gray-200 sticky top-0 z-30">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="h-16 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="bg-blue-600 p-2 rounded-lg">
+                <FileText className="w-5 h-5 text-white" />
+              </div>
+              <h1 className="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-indigo-600 hidden sm:block">
+                Receipt Scanner AI
+              </h1>
+              <h1 className="text-xl font-bold text-blue-600 sm:hidden">
+                Receipt AI
+              </h1>
+            </div>
+            
+            <div className="flex items-center gap-4 text-sm font-medium text-gray-600">
+               <span>{user ? '同期完了' : '接続中...'}</span>
+            </div>
+          </div>
+
+          {/* Navigation Tabs */}
+          <div className="flex gap-6 -mb-px overflow-x-auto no-scrollbar">
+            <button 
+              onClick={() => setActiveTab('receipts')}
+              className={`pb-3 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors whitespace-nowrap ${
+                activeTab === 'receipts' 
+                  ? 'border-blue-600 text-blue-600' 
+                  : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+              }`}
+            >
+              <LayoutDashboard className="w-4 h-4" />
+              レシート貼り付け
+            </button>
+            <button 
+              onClick={() => setActiveTab('manual')}
+              className={`pb-3 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors whitespace-nowrap ${
+                activeTab === 'manual' 
+                  ? 'border-blue-600 text-blue-600' 
+                  : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+              }`}
+            >
+              <PenLine className="w-4 h-4" />
+              手入力
+            </button>
+            <button 
+              onClick={() => setActiveTab('fixed_expenses')}
+              className={`pb-3 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors whitespace-nowrap ${
+                activeTab === 'fixed_expenses' 
+                  ? 'border-blue-600 text-blue-600' 
+                  : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+              }`}
+            >
+              <Repeat className="w-4 h-4" />
+              固定費
+            </button>
+            <button 
+              onClick={() => setActiveTab('history')}
+              className={`pb-3 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors whitespace-nowrap ${
+                activeTab === 'history' 
+                  ? 'border-blue-600 text-blue-600' 
+                  : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+              }`}
+            >
+              <History className="w-4 h-4" />
+              履歴一覧
+            </button>
+            <button 
+              onClick={() => setActiveTab('calendar')}
+              className={`pb-3 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors whitespace-nowrap ${
+                activeTab === 'calendar' 
+                  ? 'border-blue-600 text-blue-600' 
+                  : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+              }`}
+            >
+              <CalendarRange className="w-4 h-4" />
+              カレンダー
+            </button>
+            <button 
+              onClick={() => setActiveTab('settings')}
+              className={`pb-3 px-1 border-b-2 font-medium text-sm flex items-center gap-2 transition-colors whitespace-nowrap ${
+                activeTab === 'settings' 
+                  ? 'border-blue-600 text-blue-600' 
+                  : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+              設定
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 w-full">
+        {renderContent()}
+      </main>
+    </div>
+  );
+}
